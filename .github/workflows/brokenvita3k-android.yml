@@ -1,0 +1,91 @@
+name: Build BrokenVita3K Android
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ master ]
+    paths:
+      - 'vita3k/**'
+      - 'android/**'
+      - 'CMakeLists.txt'
+      - '.github/workflows/brokenvita3k-android.yml'
+
+jobs:
+  build-android:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build cmake python3 python3-pip pkg-config curl zip unzip tar
+
+      - name: Setup vcpkg
+        run: |
+          if [ -d "/usr/local/share/vcpkg" ]; then
+            echo "VCPKG_ROOT=/usr/local/share/vcpkg" >> $GITHUB_ENV
+          else
+            git clone https://github.com "$HOME/vcpkg"
+            "$HOME/vcpkg/bootstrap-vcpkg.sh" -disableMetrics
+            echo "VCPKG_ROOT=$HOME/vcpkg" >> $GITHUB_ENV
+          fi
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          validate-wrappers: false
+
+      - name: Patch BrokenVita3K Core (Safe Expanded RAM + Disable Update Popup + Rebrand)
+        run: |
+          python3 - << 'EOF'
+          from pathlib import Path
+          import re
+
+          # 1. Форсируем максимальную память (+109 МБ Expanded Memory) для портов в SceSysmem.cpp
+          sysmem_cpp = Path("vita3k/modules/SceSysmem/SceSysmem.cpp")
+          if sysmem_cpp.exists():
+              txt = sysmem_cpp.read_text(encoding="utf-8")
+              old_mem = "state->game_size = GAME_PART_SIZE + game_growth(emuenv);"
+              new_mem = "state->game_size = GAME_PART_SIZE + std::max<SceSize>(game_growth(emuenv), MiB(109));"
+              if old_mem in txt:
+                  txt = txt.replace(old_mem, new_mem, 1)
+                  sysmem_cpp.write_text(txt, encoding="utf-8")
+
+          # 2. Отключаем проверку обновлений "Official Build Available" в UI/ViewModel
+          for kt_file in Path("android/app/src/main/java").rglob("*.kt"):
+              ktxt = kt_file.read_text(encoding="utf-8")
+              if "Official Build Available" in ktxt or "official_build_available" in ktxt or "releases/latest" in ktxt:
+                  ktxt = ktxt.replace("https://github.com", "http://127.0.0.1")
+                  ktxt = ktxt.replace("https://github.com", "http://127.0.0.1")
+                  kt_file.write_text(ktxt, encoding="utf-8")
+
+          # 3. Меняем ТОЛЬКО applicationId, не трогая namespace, чтобы не ломать R.* в Kotlin
+          for gradle_file in Path("android/app").glob("build.gradle*"):
+              gtxt = gradle_file.read_text(encoding="utf-8")
+              gtxt = re.sub(r'(applicationId\s*=?\s*["\'])org\.vita3k\.emulator(["\'])', r'\1org.brokenvita3k.emulator\2', gtxt)
+              gradle_file.write_text(gtxt, encoding="utf-8")
+          EOF
+
+          find android/app/src/main/res -name "strings.xml" -exec sed -i 's/>Vita3K</>BrokenVita3K</g' {} +
+
+      - name: Build Debug APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Upload BrokenVita3K APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: BrokenVita3K-ports-edition-apk
+          path: android/app/build/outputs/apk/debug/*.apk
